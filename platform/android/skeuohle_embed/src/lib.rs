@@ -587,7 +587,36 @@ pub extern "system" fn Java_com_vokki_skeuolauncher_skeuohle_SkeuoHleCore_native
     touchHLE::embed::post_camera_photo_result(request as u32, bytes);
 }
 
+/// Environment variable naming a directory of user-supplied replacements for
+/// bundled resources, laid out like the APK's assets (e.g.
+/// `touchHLE_dylibs/libiconv.2.dylib`). The host sets it so users can run
+/// their own build of an LGPL library without re-signing the APK.
+const RESOURCE_OVERRIDE_DIR: &str = "SKEUOHLE_RESOURCE_OVERRIDE_DIR";
+
+fn read_override(path: &str) -> Option<Vec<u8>> {
+    let dir = std::env::var_os(RESOURCE_OVERRIDE_DIR)?;
+    let relative = Path::new(path);
+    // Only plain relative paths: never let a resource name escape the directory.
+    if relative.is_absolute()
+        || relative.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let bytes = std::fs::read(Path::new(&dir).join(relative)).ok()?;
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(priority: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+    if let Ok(message) = CString::new(format!("Using user-supplied {path}")) {
+        unsafe { __android_log_write(4, c"SkeuoHLE".as_ptr(), message.as_ptr()) };
+    }
+    Some(bytes)
+}
+
 fn read_asset(path: &str) -> Option<Vec<u8>> {
+    if let Some(bytes) = read_override(path) {
+        return Some(bytes);
+    }
     let manager = *ASSETS.get()? as *mut c_void;
     if manager.is_null() {
         return None;

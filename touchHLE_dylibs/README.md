@@ -31,6 +31,46 @@ These are impractical to reimplement, but they are Free Software.
 * Build code: <https://github.com/touchHLE/sqlite-dylib>
 * Source code: <https://github.com/sqlite/sqlite/tree/version-3.6.10>
 
+The five libraries below are Apple builds of Free Software, like `libstdc++`
+and `libgcc` above: each carries Apple's build stamp naming the project it was
+built from. They were imported unchanged with the fork this repository is based
+on, which did not record the exact SDK they were taken from.
+
+## `libiconv.2.dylib`
+
+* License: GNU Library GPL v2 or later (see `COPYING.libiconv`)
+* Binary origin: Apple build of `libiconv-31` (GNU libiconv 1.11),
+  stamp `PROJECT:libiconv-31`
+* Source code: <https://github.com/apple-oss-distributions/libiconv/tree/libiconv-31>
+* Replacing it: SkeuoLauncher's Settings > About > Legal lets you load your own
+  build of this library instead of the bundled one (LGPL section 6).
+
+## `libbz2.1.0.dylib`
+
+* License: bzip2 license, BSD-style (see `COPYING.libbz2`)
+* Binary origin: Apple build of bzip2 1.0.5, stamp `PROJECT:bzip2-25`
+* Source code: <https://github.com/apple-oss-distributions/bzip2/tree/bzip2-21.1>
+  (bzip2 1.0.5; Apple's `bzip2-25` tag is not published)
+
+## `libxml2.2.dylib`
+
+* License: MIT (see `COPYING.libxml2`)
+* Binary origin: Apple build of libxml2, library version 10.3.0 (libxml2 2.7.x)
+* Source code: <https://github.com/apple-oss-distributions/libxml2>,
+  upstream <https://gitlab.gnome.org/GNOME/libxml2>
+
+## `libc++.1.dylib`
+
+* License: dual University of Illinois/NCSA and MIT (see `LICENSE.libcxx`)
+* Binary origin: Apple build of LLVM libc++, library version 25.1.0
+* Source code: <https://github.com/llvm/llvm-project/tree/llvmorg-3.2.0/libcxx>
+
+## `libc++abi.dylib`
+
+* License: dual University of Illinois/NCSA and MIT (see `LICENSE.libcxxabi`)
+* Binary origin: Apple build of libc++abi, stamp `PROJECT:libcppabi-15.1`
+* Source code: <https://github.com/llvm/llvm-project/tree/llvmorg-3.2.0/libcxxabi>
+
 ## Original Apple license acknowledgements
 
 > **Free Software Foundation** ( libgcc, libstdc++ )

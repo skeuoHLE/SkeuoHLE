@@ -21,6 +21,7 @@ NATIVE = {
     "vendor/PVRTDecompress": "LICENSE.md",
     "touchHLE_fonts": "LICENSE.noto",
     "touchHLE_dylibs": "COPYING.libgcc",
+    "android/angle": "LICENSE",
 }
 # Published packages sometimes omit the repository's license files. Keep
 # fallbacks version-specific so an update requires checking its notices again.
@@ -111,6 +112,9 @@ def main():
         files = set(notice_files(directory))
         if relative == "vendor/dynarmic":
             # Its README carries additional third-party notices.
+            files.add(directory / "README.md")
+        if relative == "android/angle":
+            # Version, source location and the third-party code built in.
             files.add(directory / "README.md")
         if relative == "touchHLE_dylibs":
             # Contains source locations and runtime-exception acknowledgements.
