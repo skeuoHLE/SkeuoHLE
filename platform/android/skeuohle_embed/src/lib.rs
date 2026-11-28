@@ -593,8 +593,14 @@ pub extern "system" fn Java_com_vokki_skeuolauncher_skeuohle_SkeuoHleCore_native
 /// their own build of an LGPL library without re-signing the APK.
 const RESOURCE_OVERRIDE_DIR: &str = "SKEUOHLE_RESOURCE_OVERRIDE_DIR";
 
-fn read_override(path: &str) -> Option<Vec<u8>> {
-    let dir = std::env::var_os(RESOURCE_OVERRIDE_DIR)?;
+/// Environment variable naming the directory of a downloaded asset pack laid
+/// out like the APK's assets. Large resources (guest fonts and dylibs) can ship
+/// that way instead of inside the APK; the host sets it once the pack is local.
+const RESOURCE_PACK_DIR: &str = "SKEUOHLE_RESOURCE_PACK_DIR";
+
+/// Reads `path` from the directory named by `variable`, if both exist.
+fn read_from_env_dir(variable: &str, path: &str) -> Option<Vec<u8>> {
+    let dir = std::env::var_os(variable)?;
     let relative = Path::new(path);
     // Only plain relative paths: never let a resource name escape the directory.
     if relative.is_absolute()
@@ -602,7 +608,11 @@ fn read_override(path: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let bytes = std::fs::read(Path::new(&dir).join(relative)).ok()?;
+    std::fs::read(Path::new(&dir).join(relative)).ok()
+}
+
+fn read_override(path: &str) -> Option<Vec<u8>> {
+    let bytes = read_from_env_dir(RESOURCE_OVERRIDE_DIR, path)?;
     #[link(name = "log")]
     unsafe extern "C" {
         fn __android_log_write(priority: c_int, tag: *const c_char, text: *const c_char) -> c_int;
@@ -615,6 +625,9 @@ fn read_override(path: &str) -> Option<Vec<u8>> {
 
 fn read_asset(path: &str) -> Option<Vec<u8>> {
     if let Some(bytes) = read_override(path) {
+        return Some(bytes);
+    }
+    if let Some(bytes) = read_from_env_dir(RESOURCE_PACK_DIR, path) {
         return Some(bytes);
     }
     let manager = *ASSETS.get()? as *mut c_void;
