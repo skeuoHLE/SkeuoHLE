@@ -120,3 +120,43 @@ fn reachable_route_is_wifi_without_connection_or_intervention_requirements() {
         );
     }
 }
+
+// Apple's scheduling API queues notifications on the specified run loop/mode.
+// https://developer.apple.com/documentation/systemconfiguration/scnetworkreachabilityschedulewithrunloop(_:_:_:)
+#[test]
+fn scheduling_defers_callback_and_reregistration_does_not_recurse() {
+    use crate::objc::{id, msg_class};
+    fn callback(env: &mut Environment, target: SCNetworkReachabilityRef,
+                _flags: SCNetworkReachabilityFlags, info: MutVoidPtr) {
+        let words = info.cast::<u32>();
+        let count = env.mem.read(words);
+        env.mem.write(words, count + 1);
+        let run_loop = id::from_bits(env.mem.read(words + 1));
+        let mode = id::from_bits(env.mem.read(words + 2));
+        assert!(SCNetworkReachabilityScheduleWithRunLoop(env, target, run_loop, mode));
+        assert!(!deliver_pending(env, run_loop, ns_run_loop::NSDefaultRunLoopMode, false));
+    }
+    let mut environment = crate::environment::touch_test_environment();
+    let env = &mut environment;
+    let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+    let mode = ns_string::get_static_str(env, ns_run_loop::NSDefaultRunLoopMode);
+    let name = env.mem.alloc_and_write_cstr(b"example.invalid");
+    let target = SCNetworkReachabilityCreateWithName(env, CFAllocatorRef::null(), name.cast_const());
+    let info = env.mem.alloc(12).cast::<u32>();
+    env.mem.write(info, 0);
+    env.mem.write(info + 1, run_loop.to_bits());
+    env.mem.write(info + 2, mode.to_bits());
+    type Callback = fn(&mut Environment, SCNetworkReachabilityRef, SCNetworkReachabilityFlags, MutVoidPtr);
+    let callout = env.dyld.create_guest_function(&mut env.mem, "[reachability test]", &(callback as Callback));
+    let context = env.mem.alloc_and_write(SCNetworkReachabilityContext { info: info.cast(), ..Default::default() });
+    assert!(SCNetworkReachabilitySetCallback(env, target, callout, context.cast_const()));
+    assert!(SCNetworkReachabilityScheduleWithRunLoop(env, target, run_loop, mode));
+    assert_eq!(env.mem.read(info.cast::<u32>()), 0);
+    assert!(!deliver_pending(env, run_loop, "OtherMode", false));
+    assert!(deliver_pending(env, run_loop, ns_run_loop::NSDefaultRunLoopMode, false));
+    assert_eq!(env.mem.read(info.cast::<u32>()), 1);
+    assert!(!deliver_pending(env, run_loop, ns_run_loop::NSDefaultRunLoopMode, false));
+    assert!(SCNetworkReachabilityUnscheduleFromRunLoop(env, target, run_loop, mode));
+    assert!(!SCNetworkReachabilityUnscheduleFromRunLoop(env, target, run_loop, mode));
+    CFRelease(env, target);
+}

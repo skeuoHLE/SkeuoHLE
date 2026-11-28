@@ -12,7 +12,8 @@ use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::core_foundation::cf_allocator::CFAllocatorRef;
 use crate::frameworks::core_foundation::{CFRelease, CFRetain, CFTypeRef};
 use crate::mem::{guest_size_of, ConstPtr, GuestISize, Mem, MutPtr, MutVoidPtr, SafeRead};
-use crate::objc::{objc_classes, ClassExports, HostObject};
+use crate::objc::{id, objc_classes, ClassExports, HostObject};
+use crate::frameworks::foundation::{ns_run_loop, ns_string};
 use crate::Environment;
 
 type SCNetworkReachabilityFlags = u32;
@@ -115,6 +116,7 @@ struct SCNetworkReachabilityHostObject {
     callout: Option<GuestFunction>,
     context: Option<SCNetworkReachabilityContext>,
     active_callbacks: usize,
+    last_notified_flags: Option<SCNetworkReachabilityFlags>,
     retired_contexts: Vec<SCNetworkReachabilityContext>,
 }
 impl HostObject for SCNetworkReachabilityHostObject {}
@@ -297,52 +299,63 @@ fn SCNetworkReachabilitySetCallback(
     true
 }
 
+// Notifications are asynchronous and belong to the specified run loop/mode.
+// https://developer.apple.com/documentation/systemconfiguration/scnetworkreachabilityschedulewithrunloop(_:_:_:)
 fn SCNetworkReachabilityScheduleWithRunLoop(
-    env: &mut Environment,
-    target: SCNetworkReachabilityRef,
-    _run_loop: CFTypeRef,
-    _run_loop_mode: CFTypeRef,
+    env: &mut Environment, target: SCNetworkReachabilityRef,
+    run_loop: CFTypeRef, mode: CFTypeRef,
 ) -> bool {
-    if !is_reachability(env, target) {
-        return false;
+    if !is_reachability(env, target) || run_loop.is_null() || mode.is_null() { return false; }
+    let mode_name = ns_string::to_rust_string(env, mode).into_owned();
+    if ns_run_loop::registered_in_mode(env, run_loop, target, &mode_name) { return true; }
+    if !ns_run_loop::register_mode(env, run_loop, target, mode) { return false; }
+    if !env.objc.borrow::<ns_run_loop::NSRunLoopHostObject>(run_loop).reachability_targets.contains(&target) {
+        CFRetain(env, target);
+        env.objc.borrow_mut::<ns_run_loop::NSRunLoopHostObject>(run_loop).reachability_targets.push(target);
+        env.objc.borrow_mut::<SCNetworkReachabilityHostObject>(target).last_notified_flags = None;
     }
-    // Keep the existing immediate-notification stub for now. A real run-loop
-    // source/network-change implementation is separate from this ABI fix.
-    CFRetain(env, target);
-    let (callback, info) = {
-        let host = env
-            .objc
-            .borrow_mut::<SCNetworkReachabilityHostObject>(target);
-        if host.callout.is_some() {
-            host.active_callbacks += 1;
-        }
-        (
-            host.callout,
-            host.context.map_or(MutVoidPtr::null(), |c| c.info),
-        )
-    };
-    if let Some(callback) = callback {
-        // Match GetFlags: do not invent a cellular/direct connection here.
-        let flags = current_flags(env);
-        let _: () = callback.call_from_host(env, (target, flags, info));
-        let retired = env
-            .objc
-            .borrow_mut::<SCNetworkReachabilityHostObject>(target)
-            .finish_callback();
-        for context in retired {
-            release_context(env, Some(context));
-        }
-    }
-    CFRelease(env, target);
     true
 }
 fn SCNetworkReachabilityUnscheduleFromRunLoop(
-    _env: &mut Environment,
-    _target: SCNetworkReachabilityRef,
-    _run_loop: CFTypeRef,
-    _run_loop_mode: CFTypeRef,
+    env: &mut Environment, target: SCNetworkReachabilityRef,
+    run_loop: CFTypeRef, mode: CFTypeRef,
 ) -> bool {
-    false
+    if !is_reachability(env, target) || run_loop.is_null() || mode.is_null() { return false; }
+    let mode_name = ns_string::to_rust_string(env, mode).into_owned();
+    if !ns_run_loop::registered_in_mode(env, run_loop, target, &mode_name) { return false; }
+    if ns_run_loop::unregister_mode(env, run_loop, target, mode) {
+        env.objc.borrow_mut::<ns_run_loop::NSRunLoopHostObject>(run_loop).reachability_targets.retain(|&item| item != target);
+        CFRelease(env, target);
+    }
+    true
+}
+
+pub(crate) fn deliver_pending(env: &mut Environment, run_loop: id, mode: &str, one: bool) -> bool {
+    let targets = env.objc.borrow::<ns_run_loop::NSRunLoopHostObject>(run_loop).reachability_targets.clone();
+    for &target in &targets { CFRetain(env, target); }
+    let mut handled = false;
+    for target in targets {
+        if (!handled || !one) && ns_run_loop::contains_in_mode(env, run_loop, target, mode) {
+            let flags = current_flags(env);
+            let call = {
+                let host = env.objc.borrow_mut::<SCNetworkReachabilityHostObject>(target);
+                if host.callout.is_some() && host.active_callbacks == 0 && host.last_notified_flags != Some(flags) {
+                    // Mark before calling: callback re-registration/nested run loops must not recurse.
+                    host.last_notified_flags = Some(flags);
+                    host.active_callbacks += 1;
+                    Some((host.callout.unwrap(), host.context.map_or(MutVoidPtr::null(), |c| c.info)))
+                } else { None }
+            };
+            if let Some((callback, info)) = call {
+                handled = true;
+                let _: () = callback.call_from_host(env, (target, flags, info));
+                let retired = env.objc.borrow_mut::<SCNetworkReachabilityHostObject>(target).finish_callback();
+                for context in retired { release_context(env, Some(context)); }
+            }
+        }
+        CFRelease(env, target);
+    }
+    handled
 }
 fn SCNetworkReachabilitySetDispatchQueue(
     _env: &mut Environment,

@@ -70,6 +70,7 @@ pub(crate) struct NSRunLoopHostObject {
     /// via `_touchHLE_CFRunLoopSource`) currently registered in this run
     /// loop, per Apple's CFRunLoopAddSource semantics.
     pub(crate) sources: Vec<id>,
+    pub(crate) reachability_targets: Vec<id>,
     /// Strong references to `NSPort*` objects registered via
     /// `-[NSRunLoop addPort:forMode:]`. The run loop owns its scheduled ports
     /// (per Apple's docs), so we retain them here and release on removal.
@@ -160,6 +161,7 @@ fn mode_has_work(env: &Environment, run_loop: id, mode: &str) -> bool {
                 && !state.audio_queues.is_empty())
                 || state.selector_objects.iter().any(|request| request_matches_mode(state, request, mode))
                 || state.timers.iter().any(|object| matches_mode(state, *object, mode))
+                || state.reachability_targets.iter().any(|object| matches_mode(state, *object, mode))
                 || state.ports.iter().any(|object| matches_mode(state, *object, mode))
                 || state.sources.iter().any(|object| matches_mode(state, *object, mode)
                     && env.objc.borrow::<crate::frameworks::core_foundation::cf_run_loop::CFRunLoopSourceHostObject>(*object).valid)
@@ -773,6 +775,11 @@ fn run_loop_body(
 
         // Main-thread requests without an explicit mode use common modes.
         handled |= handle_perform_requests(env, run_loop, mode);
+        if !(handled && return_after_source) {
+            handled |= crate::frameworks::system_configuration::sc_network_reachability::deliver_pending(
+                env, run_loop, mode, return_after_source);
+        }
+
         let mut sources = {
             let state = env.objc.borrow::<NSRunLoopHostObject>(run_loop);
             state
@@ -963,6 +970,7 @@ pub(crate) fn run_loop_for_thread(env: &mut Environment, this: Class, thread_id:
             independent_audio_queues: Vec::new(),
             timers: Vec::new(),
             sources: Vec::new(),
+            reachability_targets: Vec::new(),
             ports: Vec::new(),
             registrations: HashMap::new(),
             common_modes: HashSet::new(),
