@@ -140,6 +140,12 @@ fn main() {
                 // One C++ runtime per process: the core already needs
                 // libc++_shared.so, so the separate libopenal.so uses it too.
                 build.define("ANDROID_STL", "c++_shared");
+                // Align LOAD segments to 16 KiB: devices with 16 KiB pages cannot
+                // load a 4 KiB-aligned library, and Google Play rejects one for apps
+                // targeting Android 15+. The NDK toolchain adds
+                // -Wl,-z,max-page-size=16384 when this is on.
+                // https://developer.android.com/guide/practices/page-sizes
+                build.define("ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES", "ON");
             }
         }
 
