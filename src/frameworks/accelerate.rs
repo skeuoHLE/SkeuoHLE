@@ -14,7 +14,7 @@
 //! which is correct but not SIMD-optimized (sufficient for emulation).
 
 use crate::dyld::{export_c_func, FunctionExports};
-use crate::mem::{ConstPtr, GuestUSize, MutPtr, MutVoidPtr, SafeRead};
+use crate::mem::{ConstPtr, GuestUSize, Mem, MutPtr, MutVoidPtr, SafeRead};
 use crate::Environment;
 
 use std::f32::consts::PI;
@@ -377,6 +377,9 @@ fn vDSP_rmsqv(
 /// `vDSP_ctoz` — interleaved-complex to split-complex conversion.
 /// Copies interleaved complex data (real, imag, real, imag, ...) into
 /// separate real and imaginary arrays.
+///
+/// The interleaved stride counts floats, not complex pairs, so contiguous
+/// data has a stride of 2 (see the `vDSP_ctoz` comment in Apple's `vDSP.h`).
 fn vDSP_ctoz(
     env: &mut Environment,
     input: ConstPtr<f32>, // interleaved complex pairs
@@ -385,18 +388,30 @@ fn vDSP_ctoz(
     stride_output: vDSP_Length,
     n: vDSP_Length,
 ) {
-    let split: GuestDSPSplitComplex = env.mem.read(output);
-    let si = stride_input.max(1) as GuestUSize; // in float pairs => *2
-    let so = stride_output.max(1) as GuestUSize;
-    for i in 0..(n as GuestUSize) {
-        let r: f32 = env.mem.read((input + i * si * 2).cast());
-        let im: f32 = env.mem.read((input + i * si * 2 + 1).cast());
-        env.mem.write((split.realp + i * so).cast(), r);
-        env.mem.write((split.imagp + i * so).cast(), im);
+    ctoz(&mut env.mem, input, stride_input, output, stride_output, n);
+}
+
+fn ctoz(
+    mem: &mut Mem,
+    input: ConstPtr<f32>,
+    stride_input: vDSP_Length,
+    output: ConstPtr<GuestDSPSplitComplex>,
+    stride_output: vDSP_Length,
+    n: vDSP_Length,
+) {
+    let split: GuestDSPSplitComplex = mem.read(output);
+    let (realp, imagp) = (split.realp, split.imagp);
+    for i in 0..n {
+        let r: f32 = mem.read(input + i * stride_input);
+        let im: f32 = mem.read(input + i * stride_input + 1);
+        mem.write(realp + i * stride_output, r);
+        mem.write(imagp + i * stride_output, im);
     }
 }
 
 /// `vDSP_ztoc` — split-complex to interleaved-complex conversion.
+///
+/// As in [vDSP_ctoz], the interleaved stride counts floats.
 fn vDSP_ztoc(
     env: &mut Environment,
     input: ConstPtr<GuestDSPSplitComplex>,
@@ -405,14 +420,24 @@ fn vDSP_ztoc(
     stride_output: vDSP_Length,
     n: vDSP_Length,
 ) {
-    let split: GuestDSPSplitComplex = env.mem.read(input);
-    let si = stride_input.max(1) as GuestUSize;
-    let so = stride_output.max(1) as GuestUSize;
-    for i in 0..(n as GuestUSize) {
-        let r: f32 = env.mem.read((split.realp + i * si).cast());
-        let im: f32 = env.mem.read((split.imagp + i * si).cast());
-        env.mem.write((output + i * so * 2).cast(), r);
-        env.mem.write((output + i * so * 2 + 1).cast(), im);
+    ztoc(&mut env.mem, input, stride_input, output, stride_output, n);
+}
+
+fn ztoc(
+    mem: &mut Mem,
+    input: ConstPtr<GuestDSPSplitComplex>,
+    stride_input: vDSP_Length,
+    output: MutPtr<f32>,
+    stride_output: vDSP_Length,
+    n: vDSP_Length,
+) {
+    let split: GuestDSPSplitComplex = mem.read(input);
+    let (realp, imagp) = (split.realp, split.imagp);
+    for i in 0..n {
+        let r: f32 = mem.read((realp + i * stride_input).cast_const());
+        let im: f32 = mem.read((imagp + i * stride_input).cast_const());
+        mem.write(output + i * stride_output, r);
+        mem.write(output + i * stride_output + 1, im);
     }
 }
 
@@ -1141,3 +1166,50 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(cblas_scopy(_, _, _, _, _)),
     export_c_func!(cblas_sgemv(_, _, _, _, _, _, _, _, _, _, _, _)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Apps pass an interleaved stride of 2 for contiguous complex data. It
+    /// used to be doubled, so `vDSP_ztoc` wrote past the end of the buffer
+    /// ("I Want To Be Big" keeps that buffer on the stack).
+    #[test]
+    fn interleaved_stride_counts_floats() {
+        const N: u32 = 4;
+        const GUARD: f32 = -1.0;
+
+        let mut mem = Mem::new();
+        // Twice the needed size: the second half must stay untouched.
+        let interleaved: MutPtr<f32> = mem.alloc(N * 4 * 4).cast();
+        for i in 0..N * 2 {
+            mem.write(interleaved + i, i as f32);
+        }
+        for i in N * 2..N * 4 {
+            mem.write(interleaved + i, GUARD);
+        }
+        let realp: MutPtr<f32> = mem.alloc(N * 4).cast();
+        let imagp: MutPtr<f32> = mem.alloc(N * 4).cast();
+        // DSPSplitComplex is two consecutive pointers.
+        let split: MutPtr<MutPtr<f32>> = mem.alloc(8).cast();
+        mem.write(split, realp);
+        mem.write(split + 1, imagp);
+        let split: ConstPtr<GuestDSPSplitComplex> = split.cast_const().cast();
+
+        ctoz(&mut mem, interleaved.cast_const(), 2, split, 1, N);
+        for i in 0..N {
+            assert_eq!(mem.read(realp + i), (i * 2) as f32);
+            assert_eq!(mem.read(imagp + i), (i * 2 + 1) as f32);
+            mem.write(realp + i, (i * 2 + 100) as f32);
+            mem.write(imagp + i, (i * 2 + 101) as f32);
+        }
+
+        ztoc(&mut mem, split, 1, interleaved, 2, N);
+        for i in 0..N * 2 {
+            assert_eq!(mem.read(interleaved + i), (i + 100) as f32);
+        }
+        for i in N * 2..N * 4 {
+            assert_eq!(mem.read(interleaved + i), GUARD);
+        }
+    }
+}

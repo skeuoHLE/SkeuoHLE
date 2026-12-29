@@ -23,6 +23,7 @@ Quality and performance:
 
 Compatibility:
 
+- I Want To Be Big no longer crashes when it starts listening to the microphone. `vDSP_ctoz` and `vDSP_ztoc` counted their interleaved stride in complex pairs instead of floats, so its FFT wrote past the end of a stack buffer.
 - Native GLES 2.0 now enables `GL_OES_texture_3D` for shaders that use `sampler3D` when the host advertises the extension. This fixes Unity's built-in dither-mask shader failing to compile on Mesa and compatible drivers.
 
 - Fruit Ninja 1.8.0 no longer crashes when its menu music loops, and no longer draws its game into a portrait strip of the landscape screen. An `AudioQueue` AAC buffer holding a single ADTS frame couldn't be decoded, and the empty stand-in was queued in the wrong OpenAL format, which panicked. AAC queues now decode frame by frame with a decoder that persists across buffers, and a buffer that still can't be decoded is queued as silence in the source's format. Views now follow their autoresizing masks when their superview is resized, as on iOS, so the game's EAGLView fills its autorotated root view.
