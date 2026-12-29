@@ -15,14 +15,14 @@ use crate::frameworks::core_graphics::cg_affine_transform::{
     CGAffineTransform, CGAffineTransformIdentity,
 };
 use crate::frameworks::core_graphics::{CGPoint, CGRect};
-use crate::frameworks::foundation::ns_string;
+use crate::frameworks::foundation::{ns_string, NSUInteger};
 use crate::frameworks::uikit::ui_application::{
     UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight,
     UIInterfaceOrientationPortraitUpsideDown,
 };
 use crate::frameworks::uikit::ui_device::{
     UIDeviceOrientationLandscapeLeft, UIDeviceOrientationLandscapeRight,
-    UIDeviceOrientationPortraitUpsideDown,
+    UIDeviceOrientationPortrait, UIDeviceOrientationPortraitUpsideDown,
 };
 use crate::objc::{
     id, msg, msg_class, msg_super, nil, objc_classes, release, retain, ClassExports,
@@ -567,6 +567,23 @@ fn queue_or_autorotate_view(
 /// while the delegate is still constructing and sizing its child views.
 /// https://developer.apple.com/documentation/uikit/uiviewcontroller
 pub(crate) fn finish_launch_autorotation(env: &mut crate::Environment) {
+    if env.window.as_ref().is_some_and(|window| {
+        window.current_rotation() == crate::window::DeviceOrientation::Portrait
+    }) {
+        let app_orientations: Vec<String> = env
+            .bundle
+            .supported_interface_orientations()
+            .iter()
+            .map(|orientation| orientation.to_string())
+            .collect();
+        if let Some(rotation) = launch_rotation_required_by_root(env, &app_orientations) {
+            log!(
+                "Root view controller doesn't support portrait, rotating device to {:?}.",
+                rotation
+            );
+            env.on_parent_stack_in_coroutine(|window, _| window.rotate_device(rotation));
+        }
+    }
     let rotation = env.window.as_ref().map(|window| window.current_rotation());
     let screen_bounds = env.window.as_ref().map(|window| {
         let (width, height) = window.screen_coordinate_size();
@@ -579,6 +596,82 @@ pub(crate) fn finish_launch_autorotation(env: &mut crate::Environment) {
         }
     });
     finish_launch_autorotation_with_rotation(env, rotation, screen_bounds);
+}
+
+/// Since iOS 6 the interface orientations are the intersection of what the app
+/// and its root view controller support. An app that lists portrait in its
+/// `Info.plist` still launches in landscape, even when the device is upright,
+/// if its root view controller only supports landscape.
+///
+/// Returns the device rotation needed when the app is in portrait but a root
+/// view controller waiting for its launch rotation rules portrait out.
+/// https://developer.apple.com/documentation/uikit/uiviewcontroller/supportedinterfaceorientations
+fn launch_rotation_required_by_root(
+    env: &mut crate::Environment,
+    app_orientations: &[String],
+) -> Option<crate::window::DeviceOrientation> {
+    use crate::window::DeviceOrientation;
+
+    let ios_version = env
+        .options
+        .ios_version
+        .unwrap_or(crate::options::LATEST_IOS_VERSION);
+    if ios_version.0 < 6 || env.options.linked_sdk_version.is_none_or(|sdk| sdk.0 < 6) {
+        return None;
+    }
+    // UIInterfaceOrientationMask bits are `1 << UIInterfaceOrientation`.
+    let portrait = 1 << UIDeviceOrientationPortrait;
+    // UIInterfaceOrientation and UIDeviceOrientation have opposite names for
+    // the same landscape value.
+    let landscape = [
+        (
+            "UIInterfaceOrientationLandscapeRight",
+            UIInterfaceOrientationLandscapeRight,
+            DeviceOrientation::LandscapeLeft,
+        ),
+        (
+            "UIInterfaceOrientationLandscapeLeft",
+            UIInterfaceOrientationLandscapeLeft,
+            DeviceOrientation::LandscapeRight,
+        ),
+    ];
+
+    let pending = env
+        .framework_state
+        .uikit
+        .ui_view
+        .ui_window
+        .pending_autorotation
+        .clone();
+    for (window, view) in pending {
+        let controller = env.objc.borrow::<UIViewHostObject>(view).view_controller;
+        // Only a window's root view controller has a say in this.
+        if controller == nil
+            || env
+                .framework_state
+                .uikit
+                .ui_view
+                .ui_window
+                .root_view_controllers
+                .get(&window)
+                != Some(&controller)
+        {
+            continue;
+        }
+        let mask: NSUInteger = msg![env; controller supportedInterfaceOrientations];
+        if mask & portrait != 0 {
+            continue;
+        }
+        // The order in the Info.plist is the app's order of preference.
+        for app_orientation in app_orientations {
+            for (name, interface_orientation, rotation) in landscape {
+                if app_orientation == name && mask & (1 << interface_orientation) != 0 {
+                    return Some(rotation);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn finish_launch_autorotation_with_rotation(
@@ -1082,6 +1175,87 @@ mod launch_rotation_tests {
         assert_eq!(bounds, landscape);
         assert_eq!(child_frame, landscape);
         release(env, child);
+        release(env, controller);
+        release(env, root);
+        release(env, window);
+        release(env, pool);
+    }
+
+    fn landscape_only(_: &mut crate::Environment, _: id, _: crate::objc::SEL) -> NSUInteger {
+        0x18
+    }
+
+    /// "I Want To Be Big" lists portrait in its Info.plist, but its root view
+    /// controller only supports landscape.
+    #[test]
+    fn landscape_only_root_overrides_portrait_in_info_plist() {
+        let mut environment = crate::environment::touch_test_environment();
+        let env = &mut environment;
+        env.options.ios_version = Some((6, 0, 0));
+        env.options.linked_sdk_version = Some((6, 0, 0));
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let portrait = CGRect {
+            origin: CGPoint::default(),
+            size: CGSize {
+                width: 320.0,
+                height: 480.0,
+            },
+        };
+        let window: id = msg_class![env; UIWindow alloc];
+        let window: id = msg![env; window initWithFrame:portrait];
+        let controller: id = msg_class![env; UIViewController new];
+        let root: id = msg_class![env; UIView alloc];
+        let root: id = msg![env; root initWithFrame:portrait];
+        () = msg![env; controller setView:root];
+        env.framework_state
+            .uikit
+            .ui_view
+            .ui_window
+            .defer_autorotation = true;
+        () = msg![env; window setRootViewController:controller];
+
+        let orientations = |names: &[&str]| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| format!("UIInterfaceOrientation{name}"))
+                .collect()
+        };
+        let right_first = orientations(&["LandscapeRight", "LandscapeLeft", "Portrait"]);
+        let left_first = orientations(&["Portrait", "LandscapeLeft", "LandscapeRight"]);
+
+        // The default controller supports portrait, so nothing changes.
+        assert_eq!(launch_rotation_required_by_root(env, &right_first), None);
+
+        let class: crate::objc::Class = msg_class![env; UIViewController class];
+        let selector = env
+            .objc
+            .register_host_selector("supportedInterfaceOrientations".to_owned(), &mut env.mem);
+        type Callback = fn(&mut crate::Environment, id, crate::objc::SEL) -> NSUInteger;
+        let imp = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[landscape-only test callback]",
+            &(landscape_only as Callback),
+        );
+        let types = env.mem.alloc_and_write_cstr(b"I@:");
+        crate::objc::class_replaceMethod(env, class, selector, imp.to_ptr(), types.cast_const());
+
+        assert_eq!(
+            launch_rotation_required_by_root(env, &right_first),
+            Some(DeviceOrientation::LandscapeLeft)
+        );
+        assert_eq!(
+            launch_rotation_required_by_root(env, &left_first),
+            Some(DeviceOrientation::LandscapeRight)
+        );
+        // The app itself doesn't support landscape.
+        let portrait_only = orientations(&["Portrait"]);
+        assert_eq!(launch_rotation_required_by_root(env, &portrait_only), None);
+        // Apps built before iOS 6 don't use this method.
+        env.options.linked_sdk_version = Some((5, 1, 0));
+        assert_eq!(launch_rotation_required_by_root(env, &right_first), None);
+
+        finish_launch_autorotation_with_rotation(env, None, None);
+        () = msg![env; window setRootViewController:nil];
         release(env, controller);
         release(env, root);
         release(env, window);
