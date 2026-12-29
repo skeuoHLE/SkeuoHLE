@@ -41,6 +41,9 @@
 
 use super::movie_video::{MovieVideo, MovieVideoInfo};
 use crate::dyld::{ConstantExports, HostConstant};
+use crate::frameworks::core_animation::ca_layer::{
+    kCAGravityCenter, kCAGravityResize, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
+};
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::{ns_string, ns_url, NSInteger, NSUInteger};
 use crate::frameworks::uikit::ui_device::UIDeviceOrientation;
@@ -727,9 +730,7 @@ fn schedule_playback_finish(
             && end.is_finite()
             && end > 0.0
         {
-            let remaining = (end - playback_position(host))
-                .max(0.0)
-                .min(31_536_000.0);
+            let remaining = (end - playback_position(host)).max(0.0).min(31_536_000.0);
             start_at + Duration::from_secs_f64(remaining)
         } else {
             start_at + Duration::from_millis(150)
@@ -910,8 +911,8 @@ fn schedule_playback(env: &mut Environment, this: id, start_at: Instant) {
         let host = env
             .objc
             .borrow_mut::<MPMoviePlayerControllerHostObject>(this);
-        let starting_from_stop = host.playback_state == MPMoviePlaybackStateStopped
-            && host.clock_started.is_none();
+        let starting_from_stop =
+            host.playback_state == MPMoviePlaybackStateStopped && host.clock_started.is_none();
         host.playback_state = MPMoviePlaybackStatePlaying;
         if starting_from_stop
             && host.initial_playback_time.is_finite()
@@ -1643,6 +1644,11 @@ fn set_view_frame_if_needed(env: &mut Environment, view: id, frame: CGRect) {
     }
 }
 
+/// A fullscreen movie fills its parent. An embedded one keeps the frame the
+/// app gave its view, and `scalingMode` only affects how the movie is fitted
+/// inside that view.
+/// https://developer.apple.com/documentation/mediaplayer/mpmovieplayercontroller/view
+/// https://developer.apple.com/documentation/mediaplayer/mpmovieplayercontroller/scalingmode
 fn update_movie_view_frame(env: &mut Environment, player: id, view: id) {
     let use_movie_player_fix = fix_movie_player_enabled(env);
     let (video_info, scaling_mode, fullscreen, has_original_frame) = {
@@ -1673,46 +1679,34 @@ fn update_movie_view_frame(env: &mut Environment, player: id, view: id) {
                 .borrow_mut::<MPMoviePlayerControllerHostObject>(player)
                 .fullscreen_original_frame = Some(original_frame);
         }
+        set_movie_gravity(env, view, kCAGravityResize);
         set_view_frame_if_needed(env, view, bounds);
         return;
     }
-    let Some(video_info) = video_info else {
-        return;
-    };
-    let video_width = video_info.width as f32;
-    let video_height = video_info.height as f32;
-    let bounds_width = bounds.size.width;
-    let bounds_height = bounds.size.height;
-    if video_width <= 0.0 || video_height <= 0.0 || bounds_width <= 0.0 || bounds_height <= 0.0 {
+    if video_info.is_none() {
         return;
     }
 
-    let scale_x = bounds_width / video_width;
-    let scale_y = bounds_height / video_height;
-    let scale = match scaling_mode {
-        MPMovieScalingModeNone => scale_x.min(scale_y).min(1.0),
-        MPMovieScalingModeAspectFit => scale_x.min(scale_y),
-        MPMovieScalingModeAspectFill => scale_x.max(scale_y),
-        MPMovieScalingModeFill => {
-            let frame = bounds;
-            set_view_frame_if_needed(env, view, frame);
-            () = msg![env; parent setClipsToBounds:false];
-            return;
-        }
-        _ => scale_x.min(scale_y),
+    // Be lenient to apps that never gave the view a size.
+    let frame: CGRect = msg![env; view frame];
+    if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
+        set_view_frame_if_needed(env, view, bounds);
+    }
+    let gravity = match scaling_mode {
+        MPMovieScalingModeNone => kCAGravityCenter,
+        MPMovieScalingModeAspectFill => kCAGravityResizeAspectFill,
+        MPMovieScalingModeFill => kCAGravityResize,
+        _ => kCAGravityResizeAspect,
     };
-    let width = video_width * scale;
-    let height = video_height * scale;
-    let frame = CGRect {
-        origin: CGPoint {
-            x: bounds.origin.x + (bounds_width - width) * 0.5,
-            y: bounds.origin.y + (bounds_height - height) * 0.5,
-        },
-        size: CGSize { width, height },
-    };
-    set_view_frame_if_needed(env, view, frame);
-    let clips_to_bounds = scaling_mode == MPMovieScalingModeAspectFill;
-    () = msg![env; parent setClipsToBounds:clips_to_bounds];
+    set_movie_gravity(env, view, gravity);
+    // Only the movie view itself cuts off the parts that don't fit.
+    () = msg![env; view setClipsToBounds:true];
+}
+
+fn set_movie_gravity(env: &mut Environment, view: id, gravity: &'static str) {
+    let layer: id = msg![env; view layer];
+    let gravity = ns_string::get_static_str(env, gravity);
+    () = msg![env; layer setContentsGravity:gravity];
 }
 
 /// Show the latest decoded frame of each playing movie in its player's view.
@@ -1890,5 +1884,65 @@ pub(super) fn handle_players(env: &mut Environment) {
 
         // Release the retain we took when queuing this notification.
         release(env, player);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objc::msg_class;
+
+    /// "I Want To Be Big" puts a 568x320 movie view in a 320x480 parent.
+    #[test]
+    fn embedded_movie_view_keeps_the_frame_set_by_the_app() {
+        let mut environment = crate::environment::touch_test_environment();
+        let env = &mut environment;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let rect = |x, width, height| CGRect {
+            origin: CGPoint { x, y: 0.0 },
+            size: CGSize { width, height },
+        };
+        let parent: id = msg_class![env; UIView alloc];
+        let parent: id = msg![env; parent initWithFrame:(rect(0.0, 320.0, 480.0))];
+        let player: id = msg_class![env; MPMoviePlayerController alloc];
+        env.objc
+            .borrow_mut::<MPMoviePlayerControllerHostObject>(player)
+            .video_info = Some(MovieVideoInfo {
+            width: 1200,
+            height: 752,
+        });
+        let view = ensure_view(env, player);
+        let layer: id = msg![env; view layer];
+        () = msg![env; parent addSubview:view];
+
+        let app_frame = rect(-38.0, 568.0, 320.0);
+        () = msg![env; view setFrame:app_frame];
+        for (mode, expected) in [
+            (MPMovieScalingModeNone, kCAGravityCenter),
+            (MPMovieScalingModeAspectFit, kCAGravityResizeAspect),
+            (MPMovieScalingModeAspectFill, kCAGravityResizeAspectFill),
+            (MPMovieScalingModeFill, kCAGravityResize),
+        ] {
+            env.objc
+                .borrow_mut::<MPMoviePlayerControllerHostObject>(player)
+                .scaling_mode = mode;
+            update_movie_view_frame(env, player, view);
+            let frame: CGRect = msg![env; view frame];
+            assert_eq!(frame, app_frame);
+            let gravity: id = msg![env; layer contentsGravity];
+            assert_eq!(ns_string::to_rust_string(env, gravity), expected);
+            let parent_clips: bool = msg![env; parent clipsToBounds];
+            assert!(!parent_clips);
+        }
+
+        // A view without a size still shows up.
+        () = msg![env; view setFrame:(rect(0.0, 0.0, 0.0))];
+        update_movie_view_frame(env, player, view);
+        let frame: CGRect = msg![env; view frame];
+        assert_eq!(frame, rect(0.0, 320.0, 480.0));
+
+        () = msg![env; view removeFromSuperview];
+        release(env, parent);
+        release(env, pool);
     }
 }
